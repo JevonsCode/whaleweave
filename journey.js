@@ -18,7 +18,7 @@ import {
 } from './ocean.js'
 import { SeaAudio } from './sea-audio.js'
 import { lesson, driftingLights, drift, paintTide, tideLength, taken, harvest, rendezvous } from './tide.js'
-import { Sky } from './sky.js'
+import { Sky } from './sky.js?v=2'
 const $ = (s) => document.querySelector(s)
 const board = $('#sky'),
   panel = $('#panel')
@@ -74,8 +74,13 @@ const state = {
   guide: null,
 }
 const S = state
-let gesture = null,
-  toast,
+const pens = S.pens = new Map()
+function heldDust() {
+  let bits = 0
+  for (const pen of pens.values()) bits |= pen.dust
+  return bits
+}
+let toast,
   last = 0,
   seen = [],
   crossed = 0,
@@ -361,7 +366,7 @@ function tick() {
     for (let g of S.net.stars) sky.burst([g.x, g.y], '#ffdd89', 30)
     change = true
   }
-  const echoPoint = !gesture && rendezvous(S)
+  const echoPoint = !pens.size && rendezvous(S)
   if (echoPoint) {
     S.echo = true
     change = true
@@ -391,7 +396,7 @@ function frame(ts) {
     tick()
   }
   sky.render(S, dt)
-  paintTide(sky, S, gesture?.dust || 0)
+  paintTide(sky, S, heldDust())
   lesson(sky, S)
   renderOnce = false
 }
@@ -399,35 +404,42 @@ function local(e) {
   const r = board.getBoundingClientRect()
   return sky.world(e.clientX - r.left, e.clientY - r.top)
 }
-function cancel() {
-  gesture = null
+function cancel(id) {
+  if (typeof id !== 'number') pens.clear()
+  else pens.delete(id)
+  S.draft = [...pens.values()].find(p => p.draft)?.draft
+  if (S.draft) {
+    $('#meter i').style.width = 100 * (1 - S.draft.length / S.draft.capacity) + '%'
+    return
+  }
   S.draft = null
   $('#meter').style.opacity = 0
 }
 function move(e) {
-  if (!gesture || e.pointerId !== gesture.id) return
+  const gesture = pens.get(e.pointerId)
+  if (!gesture) return
   const p = local(e),
     prev = gesture.pts.at(-1)
   if (dist(prev, p) < 3) return
-  if (S.draft?.short || S.draft?.blocked) return
+  if (gesture.draft?.short || gesture.draft?.blocked) return
   const q = [clamp(p[0], 0, 1000), clamp(p[1], 0, 500)]
   if (dist(q, prev) < 3 || gesture.pts.length >= 950) return
   gesture.pts.push(q)
-  const make = () => stroke({ ...S.map, breath: tideLength(S.map, gesture.dust, S.echo) }, gesture.pts, S.t)
-  S.draft = make()
+  const make = () => stroke({ ...S.map, breath: tideLength(S.map, gesture.dust, gesture.echo) }, gesture.pts, S.t)
+  S.draft = gesture.draft = make()
   if (!S.draft) return
   if (S.lights.length) {
     // Only count what the accepted tip reached before a reef or the breath limit.
     const gained = harvest(
       S.lights,
-      taken(S.routes) | gesture.dust,
+      taken(S.routes) | heldDust(),
       S.draft.pts,
       S.t,
       Math.max(0, gesture.sampled - 1),
     )
     if (gained) {
       gesture.dust |= gained
-      S.draft = make()
+      S.draft = gesture.draft = make()
       for (let [i, a] of S.lights.entries())
         if (gained & (1 << i)) {
           const p = drift(a, S.t)
@@ -439,8 +451,8 @@ function move(e) {
     gesture.sampled = S.draft.pts.length
   }
   S.draft.dust = gesture.dust
-  S.draft.resonant = S.echo
-  S.draft.capacity = tideLength(S.map, gesture.dust, S.echo)
+  S.draft.resonant = gesture.echo
+  S.draft.capacity = tideLength(S.map, gesture.dust, gesture.echo)
   if (!freeMode()) {
     $('#meter').style.opacity = 1
     $('#meter i').style.width = 100 * (1 - S.draft.length / S.draft.capacity) + '%'
@@ -455,32 +467,34 @@ function move(e) {
   if (S.draft.blocked) sound.effect('undo')
 }
 board.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || gesture || S.done || S.finish || panel.open) return
+  if (e.button !== 0 || pens.size >= 3 || S.done || S.finish || panel.open) return
   sound.unlock()
   e.preventDefault()
   let p = local(e)
   if (p[0] < -48 || p[0] > 1048 || p[1] < -65 || p[1] > 565) return
   const nearest = S.map.sources.find((a) => dist(p, a) < 59)
   if (nearest) p = penOrigin(S.map, S.routes, p)
-  gesture = { pts: [p], dust: 0, sampled: 0, id: e.pointerId, touch: new Set() }
+  const echo = S.echo && ![...pens.values()].some(g => g.echo)
+  pens.set(e.pointerId, { pts: [p], echo, dust: 0, sampled: 0, touch: new Set() })
   board.setPointerCapture(e.pointerId)
   sound.effect(nearest ? 'pick' : 'start', e.clientX / sky.w)
   sky.burst(p, '#9afcff', 8)
 })
 board.addEventListener('pointermove', move)
 board.addEventListener('pointerup', (e) => {
-  if (gesture?.id !== e.pointerId) return
+  const gesture = pens.get(e.pointerId)
+  if (!gesture) return
   move(e)
   const p = gesture.pts[0],
     raw = gesture.pts
-  const draft = S.draft
-  cancel()
+  const draft = gesture.draft
+  cancel(e.pointerId)
   if (!draft || draft.length < 24) {
     const [x, y] = sky.xy(p)
     if (sky.poses.some((o) => Math.hypot(o.x - x, o.y - y) < o.len * 0.45)) {
       sky.burst(p, '#9df8ff', 32)
       sound.effect('whale', x / sky.w)
-    } else guide()
+    } else if (!pens.size) guide()
     return
   }
   if (S.mode === 'replay') takeOver()
@@ -493,7 +507,7 @@ board.addEventListener('pointerup', (e) => {
   }
   draft.start = S.t
   draft.raw = raw
-  S.echo = false
+  if (gesture.echo) S.echo = false
   S.routes.push(draft)
   S.net = weave(S.map, S.routes)
   S.guide = null
@@ -508,7 +522,7 @@ board.addEventListener('pointerup', (e) => {
 })
 for (const type of ['pointercancel', 'lostpointercapture'])
   board.addEventListener(type, (e) => {
-    if (gesture?.id === e.pointerId) cancel()
+    if (pens.has(e.pointerId)) cancel(e.pointerId)
   })
 window.addEventListener('blur', cancel)
 document.addEventListener('visibilitychange', () => {
@@ -712,7 +726,7 @@ function help() {
     'help',
     '如何织一片星海',
     part('✦', '按住光源，划过星星再松手。鲸会沿着你的笔迹巡游，光只往你画的方向走。') +
-      part('✧', '每一笔都有长度。下一笔可以从亮线上出发，也可以让它与亮线相交，接走交点后的光。') +
+      part('✧', '最多三指同时画，交叉的鲸迹可以传光。每一笔都有长度。下一笔可以从亮线上出发，也可以让它与亮线相交，接走交点后的光。') +
       part('⁑', '双星要两条亮线穿过。绕开紫色漩涡，鲸迹碰到它就会中断。') +
       part('✷', '蓝光点亮蓝星，粉光点亮花星。两种光汇合后，再用紫光点亮紫星。') +
       part('✵', '划过移动的绿星屑，能给这一笔补充航程。两头鲸在交点相遇，下一笔也会加长。') +

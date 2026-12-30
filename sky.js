@@ -540,7 +540,11 @@ export class Sky {
     c.save()
     c.globalAlpha = 1 - victory * 0.62
     routes.forEach((r) => this.trail(r, t))
-    if (draft) this.trail(draft, t, true)
+    for (const pen of state.pens.values()) {
+      if (!pen.draft) continue
+      this.max = pen.draft.capacity
+      this.trail(pen.draft, t, true)
+    }
     for (let j of net.junctions) {
       const [x, y] = this.xy(j.p)
       if (j.at > t) {
